@@ -139,13 +139,22 @@ where
         let total_bases = sub_offset + K;
         let bytes_needed = total_bases.div_ceil(4);
 
-        // Read bytes into u128 accumulator (handles up to 64 bases = K≤61 with sub_offset≤3).
+        // Read up to 16 bytes (64 bases) into a u128 accumulator, left-aligned.
+        let head_bytes = bytes_needed.min(16);
         let mut val = 0u128;
-        for i in 0..bytes_needed {
+        for i in 0..head_bytes {
             val = (val << 8) | packed[byte_start + i] as u128;
         }
-        // Left-align to 128 bits, then skip sub_offset bases.
-        val <<= (16 - bytes_needed) * 8 + 2 * sub_offset;
+        val <<= (16 - head_bytes) * 8;
+        // Skip the sub_offset bases before the k-mer. A k-mer of 62 or 63
+        // bases that does not start on a byte boundary spans 17 bytes; the
+        // bases this shift frees at the low end come from the 17th byte.
+        if sub_offset > 0 {
+            val <<= 2 * sub_offset;
+            if bytes_needed > 16 {
+                val |= (packed[byte_start + 16] as u128) >> (8 - 2 * sub_offset);
+            }
+        }
         // Extract top 2*K bits → right-align.
         let result = val >> (128 - 2 * K);
 
@@ -586,5 +595,54 @@ mod tests {
         let rc_rc = rc.reverse_complement();
         assert_eq!(rc_rc, kmer);
         let _ = rc_label;
+    }
+
+    /// Pack ASCII bases 4 per byte, MSB-first (the super k-mer bin format).
+    fn pack_2bit(seq: &[u8]) -> Vec<u8> {
+        let mut packed = vec![0u8; seq.len().div_ceil(4)];
+        for (j, &b) in seq.iter().enumerate() {
+            packed[j / 4] |= (Base::map_base(b) as u8) << (6 - 2 * (j % 4));
+        }
+        packed
+    }
+
+    fn check_from_packed_2bit<const K: usize>()
+    where
+        Kmer<K>: KmerBits,
+    {
+        // a sequence without short periods, so that a shifted or truncated
+        // read cannot go unnoticed
+        let mut x = 0x9E37_79B9_7F4A_7C15u64;
+        let seq: Vec<u8> = (0..K + 12)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                b"ACGT"[(x >> 33) as usize & 3]
+            })
+            .collect();
+        let packed = pack_2bit(&seq);
+        for offset in 0..=12 {
+            assert_eq!(
+                Kmer::<K>::from_packed_2bit(&packed, offset).string_label(),
+                Kmer::<K>::from_ascii(&seq, offset).string_label(),
+                "K = {K}, base offset {offset}"
+            );
+        }
+    }
+
+    /// Every base offset within a byte, for k-mers up to the 63 bases that
+    /// span 17 packed bytes when they do not start on a byte boundary.
+    #[test]
+    fn test_from_packed_2bit_all_offsets() {
+        check_from_packed_2bit::<1>();
+        check_from_packed_2bit::<4>();
+        check_from_packed_2bit::<31>();
+        check_from_packed_2bit::<32>();
+        check_from_packed_2bit::<33>();
+        check_from_packed_2bit::<60>();
+        check_from_packed_2bit::<61>();
+        check_from_packed_2bit::<62>();
+        check_from_packed_2bit::<63>();
     }
 }
